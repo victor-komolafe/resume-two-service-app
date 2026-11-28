@@ -1,0 +1,23 @@
+# .NET build output
+bin/
+obj/
+
+# Terraform: local working files and state (state lives in Azure Storage)
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+.terraform.lock.hcl
+crash.log
+
+# Secrets and local settings
+.env
+*.env
+*.pfx
+*.pem
+appsettings.Development.json
+
+# OS / editor
+.DS_Store
+.vs/
+.vscode/
