@@ -1,0 +1,87 @@
+name: build-and-deploy
+
+on:
+  pull_request:
+    branches: [main]      # PRs: build both images to check the Dockerfiles
+  push:
+    branches: [main]      # merging a PR into main = deploy
+  workflow_dispatch:       # manual run (used for the "from an empty resource group" proof)
+
+permissions:
+  contents: read
+  id-token: write          # lets GitHub request an OIDC token for Azure (no stored password)
+
+env:
+  ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+  ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+  ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+  ARM_USE_OIDC: "true"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build API image
+        run: docker build -t resume-api:ci ./api
+
+      - name: Build web image
+        run: docker build -t resume-web:ci ./web
+
+      - name: Show final image sizes
+        run: docker image ls --format "table {{.Repository}}\t{{.Tag}}\t{{.Size}}" | grep -E "REPOSITORY|resume-"
+
+  deploy:
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Sign in to Azure (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+
+      - name: Terraform init (remote state)
+        working-directory: infra
+        run: |
+          terraform init -input=false \
+            -backend-config="resource_group_name=${{ vars.TFSTATE_RG }}" \
+            -backend-config="storage_account_name=${{ vars.TFSTATE_ACCOUNT }}" \
+            -backend-config="container_name=tfstate" \
+            -backend-config="key=resume.tfstate"
+
+      # The registry must exist before images can be pushed to it.
+      - name: Terraform apply (registry first)
+        working-directory: infra
+        run: terraform apply -auto-approve -input=false -target=azurerm_container_registry.acr
+
+      - name: Build and push images
+        run: |
+          ACR=$(terraform -chdir=infra output -raw acr_name)
+          SERVER=$(terraform -chdir=infra output -raw acr_login_server)
+          az acr login --name "$ACR"
+          docker build -t "$SERVER/resume-api:${{ github.sha }}" ./api
+          docker build -t "$SERVER/resume-web:${{ github.sha }}" ./web
+          docker push "$SERVER/resume-api:${{ github.sha }}"
+          docker push "$SERVER/resume-web:${{ github.sha }}"
+
+      - name: Terraform apply (everything, new image tag)
+        working-directory: infra
+        run: terraform apply -auto-approve -input=false -var="image_tag=${{ github.sha }}"
+
+      - name: Show URLs
+        working-directory: infra
+        run: |
+          echo "### Deployed" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Web: $(terraform output -raw web_url)" >> "$GITHUB_STEP_SUMMARY"
+          echo "- API: $(terraform output -raw api_url)" >> "$GITHUB_STEP_SUMMARY"
+          terraform output
